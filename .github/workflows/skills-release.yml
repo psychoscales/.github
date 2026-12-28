@@ -1,0 +1,443 @@
+name: Skills Release
+
+on:
+  workflow_call:
+    inputs:
+      targets:
+        description: Release targets (all, clawhub, or skillhub)
+        required: false
+        type: string
+        default: 'all'
+      version:
+        description: SemVer override (defaults to each manifest version)
+        required: false
+        type: string
+        default: ''
+      owner:
+        description: Optional ClawHub publisher/org handle override
+        required: false
+        type: string
+        default: ''
+      skills:
+        description: Comma-separated skill directory names to publish (empty = all)
+        required: false
+        type: string
+        default: ''
+      tags:
+        description: Comma-separated ClawHub dist-tags override (defaults to clawhub.json tags)
+        required: false
+        type: string
+        default: ''
+      changelog:
+        description: Release changelog message
+        required: false
+        type: string
+        default: ''
+      skip_existing:
+        description: Treat already-published ClawHub versions as success
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: Validate and dry-run without uploading
+        required: false
+        type: boolean
+        default: false
+      tooling_ref:
+        description: Ref of psychoscales/.github to check out for shared scripts
+        required: false
+        type: string
+        default: 'v1'
+      clawhub_cli_version:
+        description: ClawHub CLI npm version
+        required: false
+        type: string
+        default: '0.28.3'
+      validator_command:
+        description: Custom validator command (empty = run scripts/sync-and-validate.py --check if present)
+        required: false
+        type: string
+        default: ''
+    secrets:
+      CLAWHUB_TOKEN:
+        required: false
+      SKILLHUB_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Validate suite and resolve targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run_clawhub: ${{ steps.resolve.outputs.run_clawhub }}
+      run_skillhub: ${{ steps.resolve.outputs.run_skillhub }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Resolve targets
+        id: resolve
+        env:
+          INPUT_TARGETS: ${{ inputs.targets }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          targets = (os.environ.get("INPUT_TARGETS", "").strip() or "all").lower()
+          allowed = {"all", "clawhub", "skillhub"}
+          if targets not in allowed:
+              print(f"::error::Invalid targets={targets!r}; expected one of {sorted(allowed)}")
+              raise SystemExit(1)
+
+          has_clawhub = Path("clawhub.json").is_file()
+          has_skillhub = Path("skillhub.json").is_file()
+
+          if targets == "clawhub" and not has_clawhub:
+              print("::error::targets=clawhub was requested, but clawhub.json is missing.")
+              raise SystemExit(1)
+          if targets == "skillhub" and not has_skillhub:
+              print("::error::targets=skillhub was requested, but skillhub.json is missing.")
+              raise SystemExit(1)
+          if targets == "all" and not (has_clawhub or has_skillhub):
+              print("::error::No clawhub.json or skillhub.json found in repository.")
+              raise SystemExit(1)
+
+          run_clawhub = has_clawhub and targets in {"all", "clawhub"}
+          run_skillhub = has_skillhub and targets in {"all", "skillhub"}
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
+              fh.write(f"run_clawhub={'true' if run_clawhub else 'false'}\n")
+              fh.write(f"run_skillhub={'true' if run_skillhub else 'false'}\n")
+          print(f"targets={targets} run_clawhub={run_clawhub} run_skillhub={run_skillhub}")
+          PY
+
+      - name: Run suite validator
+        env:
+          VALIDATOR_COMMAND: ${{ inputs.validator_command }}
+        run: |
+          set -euo pipefail
+          if [ -n "$VALIDATOR_COMMAND" ]; then
+            bash -lc "$VALIDATOR_COMMAND"
+          elif [ -f scripts/sync-and-validate.py ]; then
+            python3 scripts/sync-and-validate.py --check
+          else
+            echo "No suite validator found; skipping."
+          fi
+
+  publish-clawhub:
+    name: Publish skills to ClawHub
+    needs: prepare
+    if: needs.prepare.outputs.run_clawhub == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: publish-clawhub-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v7
+        with:
+          path: caller
+
+      - name: Checkout shared tooling
+        uses: actions/checkout@v7
+        with:
+          repository: psychoscales/.github
+          ref: ${{ inputs.tooling_ref }}
+          path: tooling
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Resolve release parameters
+        id: params
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_OWNER: ${{ inputs.owner }}
+          INPUT_SKILLS: ${{ inputs.skills }}
+          INPUT_TAGS: ${{ inputs.tags }}
+          INPUT_CHANGELOG: ${{ inputs.changelog }}
+          INPUT_SKIP_EXISTING: ${{ inputs.skip_existing }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import uuid
+          from pathlib import Path
+
+          manifest = json.loads(Path("caller/clawhub.json").read_text(encoding="utf-8"))
+          manifest_version = str(manifest["version"]).strip()
+
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          repo = os.environ.get("GITHUB_REPOSITORY", "").strip() or "repository"
+          input_version = os.environ.get("INPUT_VERSION", "").strip()
+          input_owner = os.environ.get("INPUT_OWNER", "").strip()
+          input_skills = os.environ.get("INPUT_SKILLS", "").strip()
+          input_tags = os.environ.get("INPUT_TAGS", "").strip()
+          input_changelog = os.environ.get("INPUT_CHANGELOG", "").strip()
+          input_skip_existing = os.environ.get("INPUT_SKIP_EXISTING", "").strip().lower()
+          input_dry_run = os.environ.get("INPUT_DRY_RUN", "").strip().lower()
+
+          if event_name == "push":
+              tag_version = ref_name[1:] if ref_name.startswith("v") else ref_name
+              if tag_version != manifest_version:
+                  print(
+                      f"::error::Tag {ref_name} does not match clawhub.json version v{manifest_version}"
+                  )
+                  raise SystemExit(1)
+              version = manifest_version
+              owner = ""
+              skills = ""
+              tags = ""
+              changelog = f"Release {ref_name} from {repo}"
+              skip_existing = "false"
+              dry_run = "false"
+          else:
+              version = input_version or manifest_version
+              owner = input_owner
+              skills = input_skills
+              tags = input_tags
+              changelog = input_changelog or f"Release v{version} from {repo}"
+              skip_existing = "true" if input_skip_existing == "true" else "false"
+              dry_run = "true" if input_dry_run == "true" else "false"
+
+          out_path = Path(os.environ["GITHUB_OUTPUT"])
+          delimiter = f"EOF_{uuid.uuid4().hex}"
+          lines = [
+              f"VERSION={version.replace(chr(10), ' ').strip()}",
+              f"OWNER={owner.replace(chr(10), ' ').strip()}",
+              f"SKILLS={skills.replace(chr(10), ' ').strip()}",
+              f"TAGS={tags.replace(chr(10), ' ').strip()}",
+              f"SKIP_EXISTING={skip_existing}",
+              f"DRY_RUN={dry_run}",
+              f"CHANGELOG<<{delimiter}",
+              changelog,
+              delimiter,
+          ]
+          with out_path.open("a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Verify CLAWHUB_TOKEN secret
+        if: steps.params.outputs.DRY_RUN != 'true'
+        env:
+          CLAWHUB_TOKEN: ${{ secrets.CLAWHUB_TOKEN }}
+        run: |
+          if [ -z "$CLAWHUB_TOKEN" ]; then
+            echo "::error::Missing CLAWHUB_TOKEN secret. Configure it as an organization secret on psychoscales (or repository secret)."
+            exit 1
+          fi
+          case "$CLAWHUB_TOKEN" in
+            clh_*) ;;
+            *)
+              echo "::error::CLAWHUB_TOKEN must start with 'clh_' (personal ClawHub API token)."
+              exit 1
+              ;;
+          esac
+
+      - name: Install ClawHub CLI
+        env:
+          CLAWHUB_CLI_VERSION: ${{ inputs.clawhub_cli_version }}
+        run: |
+          set -euo pipefail
+          npm install -g "clawhub@${CLAWHUB_CLI_VERSION}"
+          clawhub --cli-version
+
+      - name: Publish skills to ClawHub
+        env:
+          CLAWHUB_TOKEN: ${{ secrets.CLAWHUB_TOKEN }}
+          VERSION: ${{ steps.params.outputs.VERSION }}
+          OWNER: ${{ steps.params.outputs.OWNER }}
+          SKILLS: ${{ steps.params.outputs.SKILLS }}
+          TAGS: ${{ steps.params.outputs.TAGS }}
+          CHANGELOG: ${{ steps.params.outputs.CHANGELOG }}
+          SKIP_EXISTING: ${{ steps.params.outputs.SKIP_EXISTING }}
+          DRY_RUN: ${{ steps.params.outputs.DRY_RUN }}
+        run: |
+          args=(
+            tooling/scripts/publish-clawhub.py
+            --repo-root "$GITHUB_WORKSPACE/caller"
+            --require-cli
+            --skip-validate
+            --version "$VERSION"
+            --changelog "$CHANGELOG"
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          )
+          if [ -n "$OWNER" ]; then
+            args+=(--owner "$OWNER")
+          fi
+          if [ -n "$SKILLS" ]; then
+            args+=(--skills "$SKILLS")
+          fi
+          if [ -n "$TAGS" ]; then
+            args+=(--tags "$TAGS")
+          fi
+          if [ "$SKIP_EXISTING" = "true" ]; then
+            args+=(--skip-existing)
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python3 "${args[@]}"
+
+  publish-skillhub:
+    name: Publish skills to SkillHub
+    needs: prepare
+    if: needs.prepare.outputs.run_skillhub == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: publish-skillhub-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v7
+        with:
+          path: caller
+
+      - name: Checkout shared tooling
+        uses: actions/checkout@v7
+        with:
+          repository: psychoscales/.github
+          ref: ${{ inputs.tooling_ref }}
+          path: tooling
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Resolve release parameters
+        id: params
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SKILLS: ${{ inputs.skills }}
+          INPUT_CHANGELOG: ${{ inputs.changelog }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import uuid
+          from pathlib import Path
+
+          manifest = json.loads(Path("caller/skillhub.json").read_text(encoding="utf-8"))
+          manifest_version = str(manifest["version"]).strip()
+
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          repo = os.environ.get("GITHUB_REPOSITORY", "").strip() or "repository"
+          input_version = os.environ.get("INPUT_VERSION", "").strip()
+          input_skills = os.environ.get("INPUT_SKILLS", "").strip()
+          input_changelog = os.environ.get("INPUT_CHANGELOG", "").strip()
+          input_dry_run = os.environ.get("INPUT_DRY_RUN", "").strip().lower()
+
+          if event_name == "push":
+              tag_version = ref_name[1:] if ref_name.startswith("v") else ref_name
+              if tag_version != manifest_version:
+                  print(
+                      f"::error::Tag {ref_name} does not match skillhub.json version v{manifest_version}"
+                  )
+                  raise SystemExit(1)
+              version = manifest_version
+              skills = ""
+              changelog = f"Release {ref_name} from {repo}"
+              dry_run = "false"
+          else:
+              version = input_version or manifest_version
+              skills = input_skills
+              changelog = input_changelog or f"Release v{version} from {repo}"
+              dry_run = "true" if input_dry_run == "true" else "false"
+
+          out_path = Path(os.environ["GITHUB_OUTPUT"])
+          delimiter = f"EOF_{uuid.uuid4().hex}"
+          lines = [
+              f"VERSION={version.replace(chr(10), ' ').strip()}",
+              f"SKILLS={skills.replace(chr(10), ' ').strip()}",
+              f"DRY_RUN={dry_run}",
+              f"CHANGELOG<<{delimiter}",
+              changelog,
+              delimiter,
+          ]
+          with out_path.open("a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Verify SKILLHUB_TOKEN secret
+        if: steps.params.outputs.DRY_RUN != 'true'
+        env:
+          SKILLHUB_TOKEN: ${{ secrets.SKILLHUB_TOKEN }}
+        run: |
+          if [ -z "$SKILLHUB_TOKEN" ]; then
+            echo "::error::Missing SKILLHUB_TOKEN secret. Configure it as an organization secret on psychoscales (or repository secret)."
+            exit 1
+          fi
+          case "$SKILLHUB_TOKEN" in
+            skh_*) ;;
+            *)
+              echo "::error::SKILLHUB_TOKEN must start with 'skh_' (personal SkillHub community API token)."
+              exit 1
+              ;;
+          esac
+
+      - name: Install SkillHub CLI
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          if curl -fsSL --connect-timeout 15 --max-time 60 --retry 4 --retry-delay 5 --retry-all-errors \
+            "https://skillhub.cn/install/install.sh" -o "$TMP_DIR/install.sh"; then
+            bash "$TMP_DIR/install.sh" --cli-only --no-skills --no-self-upgrade
+          else
+            echo "::warning::skillhub.cn installer failed; falling back to official COS tarball"
+            curl -fsSL --connect-timeout 15 --max-time 60 --retry 4 --retry-delay 5 --retry-all-errors \
+              "https://skillhub-1388575217.cos.ap-guangzhou.myqcloud.com/install/latest.tar.gz" -o "$TMP_DIR/latest.tar.gz"
+            tar -xzf "$TMP_DIR/latest.tar.gz" -C "$TMP_DIR"
+            bash "$TMP_DIR/cli/install.sh" --cli-only --no-skills --no-self-upgrade
+          fi
+          test -x "$HOME/.local/bin/skillhub"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Publish skills to SkillHub
+        env:
+          SKILLHUB_TOKEN: ${{ secrets.SKILLHUB_TOKEN }}
+          VERSION: ${{ steps.params.outputs.VERSION }}
+          SKILLS: ${{ steps.params.outputs.SKILLS }}
+          CHANGELOG: ${{ steps.params.outputs.CHANGELOG }}
+          DRY_RUN: ${{ steps.params.outputs.DRY_RUN }}
+        run: |
+          args=(
+            tooling/scripts/publish-skillhub.py
+            --repo-root "$GITHUB_WORKSPACE/caller"
+            --require-cli
+            --skip-validate
+            --version "$VERSION"
+            --changelog "$CHANGELOG"
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          )
+          if [ -n "$SKILLS" ]; then
+            args+=(--skills "$SKILLS")
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python3 "${args[@]}"
